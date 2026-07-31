@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+#
+# Bring up the k3s cluster (if it isn't already), render the Ruby manifests
+# to YAML, and apply them.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+docker compose up -d
+
+echo "==> waiting for kubeconfig.yaml"
+until [ -s kubeconfig.yaml ]; do sleep 1; done
+export KUBECONFIG=$PWD/kubeconfig.yaml
+
+# k3s writes the kubeconfig for the in-container port; point it at the host
+# port when K3S_API_PORT overrides the default.
+if [ "${K3S_API_PORT:-6443}" != "6443" ]; then
+  sed -i "s|https://127.0.0.1:6443|https://127.0.0.1:${K3S_API_PORT}|" kubeconfig.yaml
+fi
+
+echo "==> waiting for the Kubernetes API"
+until kubectl cluster-info >/dev/null 2>&1; do sleep 2; done
+
+echo "==> rendering manifests"
+mkdir -p manifests/build
+bundle exec ruby manifests.rb > manifests/build/resources.yaml
+
+echo "==> applying"
+# Job specs are immutable; the bootstrap script is idempotent, so re-run it.
+kubectl delete job bootstrap --ignore-not-found
+kubectl apply --server-side -f manifests/build/resources.yaml

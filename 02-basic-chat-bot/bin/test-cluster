@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# Integration tests for the chat example. Stands up the local k3s cluster
+# (or reuses a running one) via bin/dev, then verifies the full stack with
+# kubectl and Matrix client API assertions — ending with a real LLM reply.
+#
+# Output: TAP (Test Anything Protocol)
+#
+# Environment variables:
+#   TIMEOUT  -- max seconds to wait for each resource (default: 300)
+#   RETRY    -- seconds between retries for poll loops  (default: 5)
+
+TIMEOUT="${TIMEOUT:-300}"
+RETRY="${RETRY:-5}"
+TESTS=9
+PASS=0
+FAIL=0
+N=0
+
+MATRIX="https://localhost:${HTTPS_PORT:-443}"
+CURL="curl -fsSk"
+
+tap_ok() {
+  N=$((N + 1)); PASS=$((PASS + 1))
+  echo "ok $N - $1"
+}
+
+tap_not_ok() {
+  N=$((N + 1)); FAIL=$((FAIL + 1))
+  echo "not ok $N - $1"
+  [ -n "${2:-}" ] && echo "# $2"
+}
+
+wait_until() {
+  local deadline=$((SECONDS + TIMEOUT))
+  while ! "$@" >/dev/null 2>&1; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      return 1
+    fi
+    sleep "$RETRY"
+  done
+  return 0
+}
+
+bin/dev
+export KUBECONFIG=$PWD/kubeconfig.yaml
+
+echo "TAP version 13"
+echo "1..$TESTS"
+
+# -- Test 1: Synapse pod ------------------------------------------------------
+if wait_until kubectl wait --for=condition=Ready pod/matrix-stack-synapse-main-0 --timeout=1s; then
+  tap_ok "synapse pod is ready"
+else
+  tap_not_ok "synapse pod is ready" "timed out after ${TIMEOUT}s"
+fi
+
+# -- Test 2: Ollama -------------------------------------------------------------
+if wait_until kubectl wait --for=condition=Available deployment/ollama --timeout=1s; then
+  tap_ok "ollama deployment is available"
+else
+  tap_not_ok "ollama deployment is available" "timed out after ${TIMEOUT}s"
+fi
+
+# -- Test 3: warm-up model pulled ----------------------------------------------
+if wait_until kubectl wait --for=condition=Complete job/ollama-pull-model --timeout=1s; then
+  tap_ok "ollama-pull-model job completed"
+else
+  tap_not_ok "ollama-pull-model job completed" "timed out after ${TIMEOUT}s"
+fi
+
+# -- Test 4: chat agent ----------------------------------------------------------
+if wait_until kubectl wait --for=condition=Available deployment/chat --timeout=1s; then
+  tap_ok "chat agent deployment is available"
+else
+  tap_not_ok "chat agent deployment is available" "timed out after ${TIMEOUT}s"
+fi
+
+# -- Test 5: FluffyChat ----------------------------------------------------------
+if wait_until kubectl wait --for=condition=Available deployment/fluffychat --timeout=1s; then
+  tap_ok "fluffychat deployment is available"
+else
+  tap_not_ok "fluffychat deployment is available" "timed out after ${TIMEOUT}s"
+fi
+
+# -- Test 6: bootstrap job -------------------------------------------------------
+if wait_until kubectl wait --for=condition=Complete job/bootstrap --timeout=1s; then
+  tap_ok "bootstrap job completed"
+else
+  tap_not_ok "bootstrap job completed" "timed out after ${TIMEOUT}s"
+fi
+
+# -- Test 7: demo login through the ingress --------------------------------------
+login() {
+  TOKEN=$($CURL -X POST "$MATRIX/_matrix/client/v3/login" \
+    -H 'content-type: application/json' \
+    -d '{"type":"m.login.password","identifier":{"type":"m.id.user","user":"demo"},"password":"demo"}' \
+    | jq -r .access_token)
+  [ -n "$TOKEN" ] && [ "$TOKEN" != "null" ]
+}
+if wait_until login; then
+  tap_ok "demo user can log in via $MATRIX"
+else
+  tap_not_ok "demo user can log in via $MATRIX" "login kept failing for ${TIMEOUT}s"
+  echo "# remaining tests depend on login; bailing"
+  echo ""
+  echo "# $PASS/$TESTS passed"
+  exit 1
+fi
+
+# -- Test 8: DM room with the agent exists ---------------------------------------
+find_room() {
+  ROOM=$($CURL -H "Authorization: Bearer $TOKEN" \
+    "$MATRIX/_matrix/client/v3/joined_rooms" | jq -r '.joined_rooms[0] // empty')
+  [ -n "$ROOM" ]
+}
+if wait_until find_room; then
+  tap_ok "demo user has a room with the agent ($ROOM)"
+else
+  tap_not_ok "demo user has a room with the agent" "no joined rooms after ${TIMEOUT}s"
+  echo ""
+  echo "# $PASS/$TESTS passed"
+  exit 1
+fi
+
+# -- Test 9: LLM round-trip --------------------------------------------------------
+# The chat agent answers asynchronously (push notification -> m.notice), so
+# wait for any later message from @chat:localhost rather than an exact body.
+SINCE=$(date +%s%3N)
+$CURL -X PUT "$MATRIX/_matrix/client/v3/rooms/$ROOM/send/m.room.message/ping-$$" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"msgtype":"m.text","body":"Say the single word: pong"}' >/dev/null
+
+reply_received() {
+  $CURL -H "Authorization: Bearer $TOKEN" \
+    "$MATRIX/_matrix/client/v3/rooms/$ROOM/messages?dir=b&limit=20" \
+    | jq -e --argjson since "$SINCE" \
+        '.chunk[] | select(.sender == "@chat:localhost" and .origin_server_ts > $since)' >/dev/null
+}
+if wait_until reply_received; then
+  tap_ok "agent replied via the LLM"
+else
+  tap_not_ok "agent replied via the LLM" "no reply from @chat:localhost after ${TIMEOUT}s"
+fi
+
+# -- Summary ----------------------------------------------------------------------
+echo ""
+echo "# $PASS/$TESTS passed, $FAIL failed"
+
+[ "$FAIL" -eq 0 ]

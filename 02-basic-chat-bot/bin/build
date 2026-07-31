@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+#
+# Build the agent and bootstrap images and push them into the compose
+# registry (localhost:5000 from the host; registry:5000 from inside k3s).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+docker build -t localhost:5000/chat:latest containers/agent
+docker push localhost:5000/chat:latest
+
+docker build -t localhost:5000/bootstrap:latest containers/bootstrap
+docker push localhost:5000/bootstrap:latest
+
+# Pick up the new image if the deployment is already running.
+if [ -s kubeconfig.yaml ]; then
+  KUBECONFIG=$PWD/kubeconfig.yaml kubectl rollout restart deployment/chat 2>/dev/null || true
+fi

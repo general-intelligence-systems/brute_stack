@@ -1,0 +1,6 @@
+# Lets k3s pull `registry:5000/*` images from the compose registry service.
+# bin/build pushes to it as localhost:5000 from the host side.
+mirrors:
+  "registry:5000":
+    endpoint:
+      - "http://registry:5000"
